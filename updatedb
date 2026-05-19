@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+
+set -eEuo pipefail
+
+# Для корректной работы скрипта необходимо наличие SSH-ключа для доступа к удалённому серверу без пароля.
+# Также на удалённом сервере должен быть доступен mysql и mysqldump.
+# Чтобы не вводить пароль при подключении к MySQL, рекомендуется настроить файл ~/.mylogin.cnf для безпарольного доступа.
+# Пример команды для создания такого файла:
+# mysql_config_editor set --login-path=client --host=127.0.0.1 --user=root --password
+# Чтобы проверить конфигурацию: mysql_config_editor print --login-path=client
+
+GREEN="\e[32m"
+RED="\e[31m"
+YELLOW="\e[33m"
+RESET="\e[0m"
+
+ok()   { printf " ${GREEN}[OK]${RESET}\n"; }
+fail() { printf " ${RED}[FAIL]${RESET}\n"; exit 1; }
+info() { printf "${YELLOW}→${RESET} $*"; }
+
+excluded_tables_init() {
+    # Если файла нет — создаём
+    if [[ ! -f "$EXCLUDED_TABLES_FILE" ]]; then
+        printf "Файл со списком исключений не найден, создаю пустой: %s\n" "$EXCLUDED_TABLES_FILE"
+        touch "$EXCLUDED_TABLES_FILE" && ok || fail
+    fi
+}
+
+drop_all_local_tables() {
+    local tables
+    tables=$(mysql --skip-column-names -e "SHOW TABLES" "$DB_NAME")
+    if [[ -n "$tables" ]]; then
+        local joined
+        joined=$(printf ' `%s`,' $tables)
+        joined=${joined%,}
+        info "Удаление всех существующих таблиц с ЛОКАЛЬНОГО сервера"
+        mysql "$DB_NAME" -e "SET FOREIGN_KEY_CHECKS=0; DROP TABLE IF EXISTS $joined; SET FOREIGN_KEY_CHECKS=1;" && ok || fail
+    fi
+}
+
+import_only_structure() {
+    info "Импортирую структуру"
+    ssh -C "$SSH_SERVER" "mysqldump --single-transaction --quick --no-data $DB_NAME" | mysql "$DB_NAME" && ok || fail
+}
+
+import_only_data() {
+    local PARAMS=""
+    while IFS= read -r line; do
+        line="${line%%#*}"  # убрать комментарии
+        line="${line#"${line%%[![:space:]]*}"}"  # trim leading
+        line="${line%"${line##*[![:space:]]}"}"  # trim trailing
+        [[ -z "$line" ]] && continue
+        PARAMS+=" --ignore-table=$DB_NAME.$line"
+    done < "$EXCLUDED_TABLES_FILE"
+
+    info "Импортирую данные"
+    ssh -C "$SSH_SERVER" "mysqldump $PARAMS --single-transaction --quick --no-create-info $DB_NAME" | mysql "$DB_NAME" && ok || fail
+}
+
+import_only_selected_tables() {
+    local PARAMS=""
+    for tbl_name in "${TABLES[@]}"; do PARAMS+=" $tbl_name"; done
+
+    count=${#TABLES[@]}
+    case $count in
+        1) tablesword="таблицы" ;;
+        *) tablesword="таблиц" ;;
+    esac
+    info "Импортирую структуру и данные ${tablesword} ${TABLES[*]}"
+    ssh -C "$SSH_SERVER" "mysqldump --single-transaction --quick $DB_NAME $PARAMS" | mysql "$DB_NAME" && ok || fail
+}
+
+main() {
+    if [[ ${#TABLES[@]} -eq 0 ]]; then
+        printf "  * Список таблиц-исключений: %s\n" "$EXCLUDED_TABLES_FILE"
+        drop_all_local_tables
+        import_only_structure
+        import_only_data
+    else
+        import_only_selected_tables
+    fi
+
+    printf "${GREEN}[Готово!]\a${RESET}\n"
+    exit 0
+}
+
+# Проверка аргументов
+if [[ $# -lt 2 ]]; then
+    printf "Пример использования: updatedb ssh_server database_name [table_name] [...table_name]\n"
+    exit 1
+fi
+
+SSH_SERVER="$1"
+DB_NAME="$2"
+TABLES=("${@:3}")
+
+# Список исключений
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EXCLUDED_TABLES_FILE="$SCRIPT_DIR/updatedb_excluded_tables.txt"
+
+printf "\n\033[33mupdatedb - импорт дампов с внешних серверов\033[0m\n"
+
+excluded_tables_init
+main
